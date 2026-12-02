@@ -52,6 +52,11 @@ parts of the shipped example will mislead you.
 listeners, mutual TLS as the access control, keeping the worker API off the
 public interface, and what NativeLink does not authenticate.
 
+**I need CI to use the cache.**
+[Use NativeLink in CI (GitHub Actions)](/how-to/ci-github-actions) wires a
+self-hosted cache into GitHub Actions with a client certificate, keeps pull
+requests from forks off it, and prints the hit count on every run.
+
 **I need to move to a newer version.**
 [Upgrade to a newer version](/how-to/upgrade-versions) is the upgrade path:
 what actually breaks between releases, the order to move the processes in, and

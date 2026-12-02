@@ -1,0 +1,311 @@
+---
+title: Use NativeLink in CI (GitHub Actions)
+description: Point GitHub Actions builds at a self-hosted NativeLink cache with nativelink-action and a client certificate, keep fork pull requests off the cache, and confirm the hits.
+---
+
+{/* archetype: how-to. See /web/apps/docs/templates/how-to.mdx */}
+
+**Who this is for:** a team with a self-hosted NativeLink cache that wants
+GitHub Actions builds to share it. **What you'll have at the end:** a workflow
+that reads from and writes to your cache on pushes and same-repository pull
+requests, builds without it on pull requests from forks, and prints the hit
+count on every run. **Time:** thirty minutes of setup, plus one cold CI build
+(eight to ten minutes on the workspace measured below).
+
+<Prerequisites>
+  A NativeLink cache that GitHub-hosted runners can reach over TLS, with client
+  certificates required ([TLS and authentication](/how-to/tls-and-auth)), and
+  the key of the CA in its `client_ca_file`. A Bazel workspace at the root of
+  the repository. If you haven't seen a cache hit yet, start with
+  [Verify your cache](/getting-started/verify-your-cache).
+</Prerequisites>
+
+## The workflow [#the-workflow]
+
+Save this as `.github/workflows/build.yml` and replace `cache.example.com:443`
+with your cache's address:
+
+<Callout type="warn" title="The server needs two things the Quickstart config lacks">
+  The action always streams build events, so the server needs the
+  `experimental_bep` service, and it sets no instance name, so every service
+  must answer to `""`. Without the first, every build fails with exit 38.
+  [Configure the server for CI](#configure-the-server-for-ci) has the config.
+</Callout>
+
+```yaml
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # "true" only when the client key reaches this run. GitHub does not
+      # pass secrets to workflows triggered by pull requests from forks.
+      USE_NATIVELINK: ${{ secrets.NATIVELINK_CLIENT_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the NativeLink client certificate
+        if: env.USE_NATIVELINK == 'true'
+        env:
+          CA_CERT: ${{ secrets.NATIVELINK_CA_CERT }}
+          CLIENT_CERT: ${{ secrets.NATIVELINK_CLIENT_CERT }}
+          CLIENT_KEY: ${{ secrets.NATIVELINK_CLIENT_KEY }}
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/nativelink"
+          mkdir -p "$dir"
+          printf '%s\n' "$CA_CERT" > "$dir/ca.crt"
+          printf '%s\n' "$CLIENT_CERT" > "$dir/client.crt"
+          printf '%s\n' "$CLIENT_KEY" > "$dir/client.key"
+          {
+            echo "build --tls_certificate=$dir/ca.crt"
+            echo "build --tls_client_certificate=$dir/client.crt"
+            echo "build --tls_client_key=$dir/client.key"
+          } >> "$HOME/.bazelrc"
+
+      - name: Point Bazel at NativeLink
+        if: env.USE_NATIVELINK == 'true'
+        uses: TraceMachina/nativelink-action@v0.0.4
+        with:
+          cache_url: grpcs://cache.example.com:443
+          bes_url: grpcs://cache.example.com:443
+          bes_results_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # Required by the action, but a self-hosted NativeLink ignores them.
+          api_key: unused
+          account: unused
+          prefix: unused
+
+      - name: Build
+        run: bazel test //... --build_event_json_file="$RUNNER_TEMP/bep.json"
+
+      - name: Report cache hits
+        if: always() && env.USE_NATIVELINK == 'true'
+        run: |
+          [ -f "$RUNNER_TEMP/bep.json" ] || exit 0
+          {
+            echo "| Bazel runner | Actions |"
+            echo "|---|---|"
+            jq -r 'select(.buildMetrics)
+              | .buildMetrics.actionSummary.runnerCount[]
+              | "| \(.name) | \(.count) |"' "$RUNNER_TEMP/bep.json"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+```
+
+The TLS flags go in `$HOME/.bazelrc`, not in the repository's `.bazelrc`.
+The action appends its own flags to the repository's `.bazelrc` and leaves no
+trailing newline, so a line appended to that file after the action runs onto
+the action's last flag and Bazel exits 2.
+
+## What to change [#what-to-change]
+
+| Input or line | What it decides |
+|---|---|
+| `cache_url` | The cache Bazel reads from and writes to. Use `grpcs://`: a client certificate only works over TLS. |
+| `bes_url` | Where Bazel streams build events. Point it at your own server. Left empty, it points at NativeLink Cloud, and the upload fails the build. |
+| `bes_results_url` | A link Bazel prints at the start and end of the build, with the invocation ID appended. The action requires one; the run's own page is the most useful value. |
+| `bazel test //...` | Your build command. Keep `--build_event_json_file`: the last step reads the hit count from it. |
+
+<Callout type="info" title="Written against nativelink-action v0.0.4">
+  The action was written for NativeLink Cloud. At `v0.0.4` it requires
+  `api_key`, `account` and `prefix`, sends `api_key` as an
+  `x-nativelink-api-key` header that a self-hosted server doesn't read, always
+  configures a Build Event Service, and writes `.bazelrc` to the working
+  directory, which is the repository root. If a later release changes any of
+  that, this page changes with it. Pin the action to a tag, as above, or to a
+  commit SHA if your policy requires one.
+</Callout>
+
+## Configure the server for CI [#configure-the-server-for-ci]
+
+This is a complete cache-only config: every service answers to the empty
+instance name, client certificates are required, and `experimental_bep`
+accepts the build events the action sends.
+
+```json5
+{
+  stores: [
+    {
+      name: "CAS",
+      filesystem: {
+        content_path: "/data/cas",
+        temp_path: "/data/tmp-cas",
+        eviction_policy: { max_bytes: "10gb" },
+      },
+    },
+    {
+      name: "AC",
+      filesystem: {
+        content_path: "/data/ac",
+        temp_path: "/data/tmp-ac",
+        eviction_policy: { max_bytes: "1gb" },
+      },
+    },
+    {
+      name: "BEP",
+      memory: { eviction_policy: { max_bytes: "100mb" } },
+    },
+  ],
+  servers: [
+    {
+      listener: {
+        http: {
+          socket_address: "0.0.0.0:50051",
+          tls: {
+            cert_file: "/etc/nativelink/tls/server.crt",
+            key_file: "/etc/nativelink/tls/server.key",
+            client_ca_file: "/etc/nativelink/tls/clients-ca.crt",
+          },
+        },
+      },
+      services: {
+        cas: [{ instance_name: "", cas_store: "CAS" }],
+        ac: [{ instance_name: "", ac_store: "AC" }],
+        capabilities: [{ instance_name: "" }],
+        bytestream: [{ instance_name: "", cas_store: "CAS" }],
+        experimental_bep: { store: "BEP" },
+      },
+    },
+  ],
+}
+```
+
+The `BEP` store is in memory, so build events are lost on restart. Nothing in
+this setup reads them back: the hit count comes from the runner's own copy of
+the build event file. The service is marked experimental in the
+[configuration reference](/reference/nativelink-config), and
+<SourceLink file="nativelink-config/src/cas_server.rs" symbol="BepConfig" /> is
+its definition.
+
+Check the config with the release you deploy <MinVersion v="1.9.1" />:
+
+```bash
+NATIVELINK_VERSION=vX.Y.Z
+docker run --rm \
+  -v $(pwd)/ci-cache.json5:/config.json5 \
+  ghcr.io/tracemachina/nativelink:${NATIVELINK_VERSION} --check /config.json5
+```
+
+A valid config prints one line and exits 0:
+
+```text
+OK: /config.json5 — 3 stores, 0 schedulers, 1 server, all references resolve
+```
+
+GitHub-hosted runners don't come from a fixed set of addresses, so the cache
+listener has to be reachable from the internet, with the client certificate
+as its only gate. Read [Security hardening](/operate/security-hardening)
+before you expose it.
+
+## Give CI a client certificate [#give-ci-a-client-certificate]
+
+Issue one certificate for CI, so you can revoke it without touching anyone
+else's. In the directory that holds the CA from the server's `client_ca_file`
+and its key:
+
+```bash
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout client.key -out client.csr -subj "/CN=github-actions"
+openssl x509 -req -in client.csr -CA clients-ca.crt -CAkey clients-ca.key \
+  -CAcreateserial -days 90 -out client.crt
+```
+
+Then store it, with the CA that signed the server's certificate, as the three
+secrets the workflow reads. Replace `OWNER/REPO` with your repository, and
+`ca.crt` with the path to that CA:
+
+```bash
+gh secret set NATIVELINK_CA_CERT --repo OWNER/REPO < ca.crt
+gh secret set NATIVELINK_CLIENT_CERT --repo OWNER/REPO < client.crt
+gh secret set NATIVELINK_CLIENT_KEY --repo OWNER/REPO < client.key
+```
+
+The certificate expires in 90 days. To cut off a leaked key sooner, add it to
+the server's `client_crl_file`
+([TLS and authentication](/how-to/tls-and-auth#make-the-client-prove-who-it-is)).
+
+## Pull requests from forks [#pull-requests-from-forks]
+
+GitHub doesn't pass repository secrets to workflows triggered by a pull request
+from a fork ([GitHub docs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#using-secrets-in-a-workflow)).
+In that run the job log shows `USE_NATIVELINK: false`, the certificate and
+action steps are skipped, and Bazel builds everything locally. The job still
+passes, and fork code never holds a key that could write to your cache.
+
+Don't switch the trigger to `pull_request_target` to give fork pull requests
+the cache. That trigger runs with your secrets, and a workflow that checks out
+the fork's code under it hands the client key to that code. Anyone with the
+key can write action results that your other builds will trust.
+
+Pull requests from branches in the same repository do get the secrets, so
+their builds write to the cache. That is a choice: anyone who can push a
+branch can also edit the workflow and read the key.
+
+<VerifyBlock>
+
+The **Report cache hits** step prints a table, and the same table appears on
+the run's summary page. A warm run looks like this:
+
+```text
+| Bazel runner | Actions |
+|---|---|
+| total | 1248 |
+| remote cache hit | 779 |
+| internal | 474 |
+```
+
+On the first run against a cold cache there is no `remote cache hit` row; the
+same actions show under a local strategy such as `processwrapper-sandbox`,
+which means they ran on the runner. Push again or re-run the job, and those rows turn into
+`remote cache hit`.
+
+One measurement, for scale: on a 12-target Rust workspace, three warm runs hit
+on all 779 actions that weren't internal, with Bazel's elapsed time between
+49.9 s and 73.6 s. The same commits with the secrets withheld built locally in
+458.5 s to 614.1 s. The cache was a single container in US East; GitHub's
+hosted runners run in several Azure regions, and runner hardware varies, so
+expect your numbers to differ.
+
+</VerifyBlock>
+
+The table comes from the build event file, not from the log. It is the same
+count as Bazel's own `processes:` line, which
+[Verify your cache](/getting-started/verify-your-cache#build-again-warm)
+explains.
+
+<Callout type="warn" title="If the cache is down, the build fails">
+  Bazel does not fall back to building locally when the cache can't be
+  reached. With the server stopped, a build exits 34 with
+  `Failed to query remote execution capabilities`. Every CI job that points
+  at the cache fails until it is back.
+</Callout>
+
+## Troubleshooting [#troubleshooting]
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Build exits 38: `The Build Event Protocol upload failed` with `UNIMPLEMENTED: HTTP status code 404` | The server has no `experimental_bep` service | Add the `BEP` store and `experimental_bep` from [the config above](#configure-the-server-for-ci) |
+| Build exits 38: `UNAVAILABLE` for a `bes-…build-faster.nativelink.net` host | `bes_url` is empty, so the action sent build events to NativeLink Cloud | Set `bes_url` to your cache's address |
+| Build exits 34: `Failed to query remote execution capabilities: UNAVAILABLE: ssl exception` | No client certificate was sent | Check that all three secrets are set, that the certificate step ran, and that the certificate is signed by the server's `client_ca_file` |
+| Build exits 34: `Failed to query remote execution capabilities: Connection refused` | The runner can't reach the cache | Check the address, the port, and that the server is up |
+| Build exits 2: `Illegal duration '600build'` | A step appended to the repository's `.bazelrc` after the action | Write extra flags to `$HOME/.bazelrc`, as the workflow does |
+| The certificate and action steps are skipped on a push to `main` | The secrets aren't set, or a name doesn't match | Set the three secrets with the names the workflow reads |
+
+## What's next [#whats-next]
+
+<NextStep href="/operate/security-hardening" title="Security hardening">
+  What else is exposed once the cache is reachable from the internet, and
+  what NativeLink does not authenticate.
+</NextStep>
+
+<NextStep href="/how-to/tls-and-auth" kind="aside" title="TLS and authentication">
+  Certificate revocation, and the TLS settings this page assumes.
+</NextStep>

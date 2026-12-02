@@ -3,6 +3,7 @@
     "stores",
     "run-multiple-workers",
     "tls-and-auth",
+    "ci-github-actions",
     "upgrade-versions",
     "migrate-an-existing-cache"
   ],
