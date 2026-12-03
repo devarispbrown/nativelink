@@ -8,8 +8,9 @@ description: Point GitHub Actions builds at a self-hosted NativeLink cache with 
 **Who this is for:** a team with a self-hosted NativeLink cache that wants
 GitHub Actions builds to share it. **What you'll have at the end:** a workflow
 that reads from and writes to your cache on pushes and same-repository pull
-requests, builds without it on pull requests from forks, and prints the hit
-count on every run. **Time:** thirty minutes of setup, plus one cold CI build
+requests, keeps Bazel's local disk cache for small edits, builds without
+NativeLink on pull requests from forks, keeps building when the cache is down,
+and prints the hit count on every run. **Time:** thirty minutes of setup, plus one cold CI build
 (eight to ten minutes on the workspace measured below).
 
 <Prerequisites>
@@ -53,6 +54,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Bazel's local disk cache, saved with the Actions cache. Bazel checks it
+      # first and NativeLink second. See "Keep the disk cache too".
+      - uses: bazel-contrib/setup-bazel@0.19.2
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: ${{ github.workflow }}
+          cache-save: ${{ github.event_name != 'pull_request' }}
+
       - name: Install the NativeLink client certificate
         if: env.USE_NATIVELINK == 'true'
         env:
@@ -66,10 +76,16 @@ jobs:
           printf '%s\n' "$CA_CERT" > "$dir/ca.crt"
           printf '%s\n' "$CLIENT_CERT" > "$dir/client.crt"
           printf '%s\n' "$CLIENT_KEY" > "$dir/client.key"
+          # Kept so the last step can restore it on a reused runner.
+          if [ -f "$HOME/.bazelrc" ]; then cp "$HOME/.bazelrc" "$RUNNER_TEMP/bazelrc.before"; else : > "$RUNNER_TEMP/bazelrc.none"; fi
           {
             echo "build --tls_certificate=$dir/ca.crt"
             echo "build --tls_client_certificate=$dir/client.crt"
             echo "build --tls_client_key=$dir/client.key"
+            # Keep building if the cache is down. See "If the cache is down".
+            echo "build --remote_local_fallback"
+            echo "build --incompatible_remote_local_fallback_for_remote_cache"
+            echo "build --bes_upload_mode=fully_async"
           } >> "$HOME/.bazelrc"
 
       - name: Point Bazel at NativeLink
@@ -98,6 +114,19 @@ jobs:
               | .buildMetrics.actionSummary.runnerCount[]
               | "| \(.name) | \(.count) |"' "$RUNNER_TEMP/bep.json"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Matters on self-hosted runners that are reused between jobs: the next
+      # job on this machine gets no key and no cache flags.
+      - name: Remove the client certificate
+        if: always() && env.USE_NATIVELINK == 'true'
+        run: |
+          bazel shutdown 2>/dev/null || true
+          if [ -f "$RUNNER_TEMP/bazelrc.before" ]; then
+            cp "$RUNNER_TEMP/bazelrc.before" "$HOME/.bazelrc"
+          elif [ -f "$RUNNER_TEMP/bazelrc.none" ]; then
+            rm -f "$HOME/.bazelrc"
+          fi
+          rm -rf "$RUNNER_TEMP/nativelink"
 ```
 
 The TLS flags go in `$HOME/.bazelrc`, not in the repository's `.bazelrc`.
@@ -123,6 +152,26 @@ the action's last flag and Bazel exits 2.
   that, this page changes with it. Pin the action to a tag, as above, or to a
   commit SHA if your policy requires one.
 </Callout>
+
+## Keep the disk cache too [#keep-the-disk-cache]
+
+NativeLink doesn't replace Bazel's local disk cache; the workflow runs both.
+Measured against setup-bazel's disk cache on the same workspace, three trials
+each ([benchmark](https://nativelink-cache-bench.devaris.workers.dev)):
+
+- **After a dependency change, NativeLink wins.** setup-bazel's recommended
+  cache key covers `MODULE.bazel` and `BUILD` files, not `Cargo.lock`, so a
+  bumped dependency is rebuilt on every rerun and every branch. With
+  NativeLink, the next branch with the same bump ran its build step in 6.0 s
+  instead of 67.7 s, rebuilding 0 actions instead of 38.
+- **On small edits to your own code, the disk cache is as fast.** Both caches
+  already hold the default branch's outputs, and a local lookup is faster than
+  a network one. NativeLink alone lost those builds by 9 to 50 s, mostly
+  downloading dependency outputs. With both caches, about half of those builds
+  were within noise and the rest 1 to 14 s slower.
+- **A second pull request with the same change** reused the first one's
+  outputs through NativeLink (0 actions rebuilt instead of 7). The disk cache
+  can't: GitHub scopes Actions caches by branch.
 
 ## Configure the server for CI [#configure-the-server-for-ci]
 
@@ -249,6 +298,47 @@ Pull requests from branches in the same repository do get the secrets, so
 their builds write to the cache. That is a choice: anyone who can push a
 branch can also edit the workflow and read the key.
 
+## Keep agents read-only [#keep-agents-read-only]
+
+A coding agent with a client certificate can write action results that your
+default branch will trust. To let agents read the cache without writing to it,
+serve them on a second listener that trusts a different CA and serves a
+read-only instance:
+
+```json5
+{
+  listener: {
+    http: {
+      socket_address: "0.0.0.0:50052",
+      tls: {
+        cert_file: "/etc/nativelink/tls/server.crt",
+        key_file: "/etc/nativelink/tls/server.key",
+        // A separate CA that signs only agent certificates.
+        client_ca_file: "/etc/nativelink/tls/readers-ca.crt",
+      },
+    },
+  },
+  services: {
+    cas: [{ instance_name: "pr", cas_store: "CAS" }],
+    ac: [{ instance_name: "pr", ac_store: "AC", read_only: true }],
+    capabilities: [{ instance_name: "pr" }],
+    bytestream: [{ instance_name: "pr", cas_store: "CAS" }],
+  },
+}
+```
+
+Add it to `servers` next to the first listener, and give agents
+`build --remote_instance_name=pr` with a certificate from the readers CA. The
+action cache is keyed by the action digest alone, so the `pr` instance reads
+the results CI wrote under `""`; `read_only` rejects its writes and tells Bazel
+not to try. `read_only` is set per instance name and a later entry for the
+same name wins
+(<SourceLink file="nativelink-config/src/cas_server.rs" symbol="action_cache_read_only_by_instance" />),
+so serve `pr` only on this listener. Tested on a deployed cache: an agent
+certificate built new actions and wrote none of them, then read CI's results
+as hits; an agent certificate on the first listener, and a CI certificate on
+this one, both failed with `ssl exception`.
+
 <VerifyBlock>
 
 The **Report cache hits** step prints a table, and the same table appears on
@@ -281,12 +371,24 @@ count as Bazel's own `processes:` line, which
 [Verify your cache](/getting-started/verify-your-cache#build-again-warm)
 explains.
 
-<Callout type="warn" title="If the cache is down, the build fails">
-  Bazel does not fall back to building locally when the cache can't be
-  reached. With the server stopped, a build exits 34 with
-  `Failed to query remote execution capabilities`. Every CI job that points
-  at the cache fails until it is back.
-</Callout>
+## If the cache is down [#if-the-cache-is-down]
+
+By default Bazel does not fall back to building locally when the cache can't
+be reached: the build exits 34 with
+`Failed to query remote execution capabilities`, and if the build events also
+go to that server, the upload fails the build with exit 38. The three flags in
+the workflow change that:
+
+| Flags | Cache unreachable |
+|---|---|
+| none | exit 34 |
+| `--remote_local_fallback` | exit 34 |
+| `--remote_local_fallback --incompatible_remote_local_fallback_for_remote_cache` | exit 0, or 38 from the build-event upload |
+| all three, with `--bes_upload_mode=fully_async` | exit 0: built locally |
+
+Tested on Bazel 9.3.3. With the cache up, the same build got the same hits
+with and without the flags. A build that falls back is as slow as a build
+without a cache, but it passes.
 
 ## Troubleshooting [#troubleshooting]
 
@@ -296,6 +398,7 @@ explains.
 | Build exits 38: `UNAVAILABLE` for a `bes-…build-faster.nativelink.net` host | `bes_url` is empty, so the action sent build events to NativeLink Cloud | Set `bes_url` to your cache's address |
 | Build exits 34: `Failed to query remote execution capabilities: UNAVAILABLE: ssl exception` | No client certificate was sent | Check that all three secrets are set, that the certificate step ran, and that the certificate is signed by the server's `client_ca_file` |
 | Build exits 34: `Failed to query remote execution capabilities: Connection refused` | The runner can't reach the cache | Check the address, the port, and that the server is up |
+| An agent's build exits 34: `Failed to query remote execution capabilities: UNAVAILABLE: ssl exception` | The agent's certificate is from the readers CA but it connects to the writer listener, or the other way round | Point agents at the read-only listener's port with `--remote_instance_name=pr` |
 | Build exits 2: `Illegal duration '600build'` | A step appended to the repository's `.bazelrc` after the action | Write extra flags to `$HOME/.bazelrc`, as the workflow does |
 | The certificate and action steps are skipped on a push to `main` | The secrets aren't set, or a name doesn't match | Set the three secrets with the names the workflow reads |
 
